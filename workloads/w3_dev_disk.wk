@@ -1,0 +1,34 @@
+# Workload 3: SPOOLing Non-Blocking Printer, Exclusive Scanner, Multi-Disk SCAN & Bitmap Allocation
+CONFIG 16384 4096 2 1 0 0
+
+PROC printJob 0 0
+  DEV_REQ 0 4
+  DEV_REQ 0 4
+  DEV_REQ 0 4
+  BLK_ALLOC 0 6
+  COMPUTE 2
+  BLK_FREE 0 2
+  EXIT
+ENDPROC
+
+PROC scanAndDisk1 0 0
+  DEV_REQ 1 3
+  DISK_R 0 90
+  BLK_ALLOC 1 4
+  DISK_R 1 40
+  EXIT
+ENDPROC
+
+PROC diskHeavy1 1 1
+  DISK_W 0 25
+  DISK_R 0 110
+  DISK_R 0 60
+  EXIT
+ENDPROC
+
+PROC diskHeavy2 1 1
+  DISK_W 0 15
+  DISK_W 0 85
+  DISK_W 0 45
+  EXIT
+ENDPROC

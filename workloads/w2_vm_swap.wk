@@ -1,0 +1,23 @@
+# Workload 2: Tight RAM (3 frames = 12288 / 4096) Page Fault Trap -> Disk Swap-In -> PC Retry -> Dirty Swap-Out
+CONFIG 12288 4096 1 1 0 0
+
+PROC vmWorker1 0 0
+  STORE 100
+  LOAD 4200
+  LOAD 8500
+  LOAD 200
+  STORE 12300
+  LOAD 16400
+  LOAD 128
+  LOAD 12350
+  EXIT
+ENDPROC
+
+PROC vmWorker2 2 0
+  STORE 50
+  LOAD 4100
+  LOAD 60
+  LOAD 8200
+  LOAD 55
+  EXIT
+ENDPROC

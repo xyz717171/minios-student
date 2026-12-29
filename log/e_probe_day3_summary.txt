@@ -1,0 +1,4 @@
+MiniOS 成员E 第3天硬件探测汇总
+成员: 542413460102 陈柯 角色 E
+ABI: 202602 | 数据点: 107 | CSV: log/e_probe_day3_data.csv
+实验组: E1 HDD区带/寻道, E2 双盘异构, E3 SSD队列深度, E4 SSD写放大/GC/热节流/散热恢复, E5 APIC突发合并窗口, E6 APIC稀疏唤醒/重配开销

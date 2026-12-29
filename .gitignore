@@ -1,0 +1,12 @@
+# Dev-C++ / TDM-GCC 编译临时产物
+*.exe
+*.o
+*.obj
+Makefile.win
+*.layout
+*.ilk
+*.pdb
+
+# Python 缓存
+__pycache__/
+*.pyc

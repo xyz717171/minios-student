@@ -1,0 +1,31 @@
+# Workload 1: Process Lifecycle (FORK/WAIT/EXIT), Mutex Contention & Deadlock Recovery
+# CONFIG ram page_size num_disks sched(0=RR) repl(0=LRU) disk(0=SCAN)
+CONFIG 16384 4096 2 0 0 0
+
+PROC parentApp 0 0
+  COMPUTE 2
+  FORK
+  COMPUTE 2
+  WAIT
+  EXIT
+ENDPROC
+
+PROC dlA 1 0
+  LOCK 0
+  COMPUTE 3
+  LOCK 1
+  COMPUTE 1
+  UNLOCK 1
+  UNLOCK 0
+  EXIT
+ENDPROC
+
+PROC dlB 1 0
+  LOCK 1
+  COMPUTE 3
+  LOCK 0
+  COMPUTE 1
+  UNLOCK 0
+  UNLOCK 1
+  EXIT
+ENDPROC
