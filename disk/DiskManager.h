@@ -90,15 +90,17 @@ private:
         long long last_gc_stalls;
         int cost_ewma_x16;   /* 近阶段单请求平均服务周期（放大16倍） */
         int cold_cost_x16;   /* 观测到的最低（冷态）服务周期（放大16倍） */
+        int cooldown_until_; /* 该盘热节流/GC 后的保持窗口（迟滞） */
         bool sampled;
         DiskPressure()
             : last_ops(0), last_io_cycles(0), last_throttles(0),
-              last_gc_stalls(0), cost_ewma_x16(0), cold_cost_x16(0), sampled(false) {}
+              last_gc_stalls(0), cost_ewma_x16(0), cold_cost_x16(0),
+              cooldown_until_(0), sampled(false) {}
     };
 
     void RefreshHardwarePressure(int now_tick);
     int SelectSwapDisk(int swap_track, int now_tick) const;
-    void AdaptIrqCoalescing(int now_tick, int gap);
+    void AdaptIrqCoalescing(int now_tick, int gap, int done_disk, bool cross_disk);
 
     std::vector<HardDisk*> disks_;
     IKernelCallbacks* callbacks_;
@@ -110,8 +112,9 @@ private:
     int irq_gap_ewma_;
     int irq_burst_score_;
     int irq_last_burst_tick_;
-    int divert_until_tick_;
+    int EstimateSwapCostX16(int disk_id, int now_tick) const;
     int last_pressure_tick_;
+    int last_done_tick_[2];  /* 各盘最近一次完成时刻，用于识别异构双盘并发中断流 */
 };
 
 } // namespace minios

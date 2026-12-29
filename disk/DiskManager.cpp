@@ -203,7 +203,7 @@ void HardDisk::PrintStatus() const {
 
 // ==================== DiskManager ====================
 
-/* 成员E第3天实测标定常量（来源：probe/E_day3_probe_analysis.md）
+/* 成员E第3~4天实测标定常量（来源：probe/E_day3_probe_analysis.md、E_day4_*.md）
  * E3: SSD 队列深度 qd<=2 无拥塞、qd>=4 起明显排队；
  * E4: 热态读延迟约为冷态 5.1 倍，约 50 个空闲 tick 冷却恢复；
  * E5/E6: APIC 合并最优窗口 win=4（节省约65%），win>=6 劣化，切换重配需 4~8 周期。 */
@@ -211,15 +211,22 @@ static const int E_SSD_QUEUE_KNEE    = 4;
 static const int E_COOLDOWN_TICKS    = 45;
 static const int E_HOT_RATIO_NUM     = 5;   /* 热态判定：单请求均耗 >= 冷态的 2.5 倍 */
 static const int E_HOT_RATIO_DEN     = 2;
+static const int E_SSD_SWAP_BASE_X16 = 2 * 16;   /* E2 冷态 SSD 服务 2 周期 */
+static const int E_HDD_SWAP_BASE_X16 = 12 * 16;  /* E2 冷态 HDD 对换区(150~197磁道)约 12 周期 */
+static const int E_COOL_FLOOR_NUM    = 4;        /* 保持窗口内按冷态 4 倍估计热成本（E4 热态 5.1 倍） */
+static const int E_QUEUE_COST_DEN    = 2;        /* 每个在途请求按冷态单请求成本 1/2 计排队增量 */
+static const int E_DIVERT_MARGIN_X16 = 16;       /* 1 周期迟滞裕度，避免频繁换道 */
 static const int E_IRQ_MAX_WINDOW    = 4;
-static const int E_IRQ_DWELL_TICKS   = 8;
+static const int E_IRQ_DWELL_TICKS   = 20;  /* 最小驻留20 tick，抑制4~8周期重配抖动 */
 static const int E_IRQ_IDLE_TICKS    = 12;
 
 DiskManager::DiskManager(int num_disks, DiskSchedPolicy policy, IKernelCallbacks* callbacks)
     : callbacks_(callbacks), ssd_swap_counter_(0),
       irq_window_(0), irq_last_change_tick_(-1), irq_last_completion_tick_(-1),
       irq_gap_ewma_(0), irq_burst_score_(0), irq_last_burst_tick_(-1000),
-      divert_until_tick_(0), last_pressure_tick_(0) {
+      last_pressure_tick_(0) {
+    last_done_tick_[0] = -1;
+    last_done_tick_[1] = -1;
     if (num_disks < 1) num_disks = 1;
     for (int i = 0; i < num_disks; ++i) {
         disks_.push_back(new HardDisk(i, policy));
@@ -275,42 +282,57 @@ void DiskManager::RefreshHardwarePressure(int now_tick) {
         /* 一旦观测到真实热节流，进入分流保持窗口（迟滞，避免冷热抖动） */
         if (d_th > 0 || d_gc >= 2) {
             int hold = (d_th > 0) ? E_COOLDOWN_TICKS : (E_COOLDOWN_TICKS / 2);
-            if (now_tick + hold > divert_until_tick_) divert_until_tick_ = now_tick + hold;
+            if (now_tick + hold > p.cooldown_until_) p.cooldown_until_ = now_tick + hold;
         }
     }
 }
 
-/* [成员E] 双盘热节流分流：冷态优先低延迟盘（磁盘位置无关特征），
- * 当该盘出现热节流、单请求均耗显著高于冷态基线或队列超过拥塞拐点时，
- * 将可迁移的对换请求分流至另一块盘；并结合两边队列长度与冷却保持窗口抑制抖动。 */
+/* [成员E第4天] 成本感知对称双盘分流：
+ * 不再仅凭“出现热节流”就盲目把对换请求从 SSD 迁移至 HDD。依据 E1/E2/E4 实测：
+ * HDD 对换区(150~197 磁道)冷态约 12 周期，而热态 SSD 约 10.2 周期，
+ * 单纯热节流时迁移反而更慢；只有当另一块盘“实测/冷却估计成本 + 排队代价”
+ * 明显低于当前盘（留出 1 周期迟滞裕度）时才分流，兼顾拥塞与热节流两类工况。 */
+int DiskManager::EstimateSwapCostX16(int disk_id, int now_tick) const {
+    const DiskPressure& p = pressure_[disk_id];
+    int fallback = (disk_id == 1) ? E_SSD_SWAP_BASE_X16 : E_HDD_SWAP_BASE_X16;
+    int base = (p.cold_cost_x16 > 0) ? p.cold_cost_x16 : fallback;
+    int cost = (p.cost_ewma_x16 > 0) ? p.cost_ewma_x16 : base;
+    /* 冷却保持窗口内按热态下界估计，避免节流刚结束就误判恢复 */
+    if (now_tick < p.cooldown_until_ && cost < base * E_COOL_FLOOR_NUM) {
+        cost = base * E_COOL_FLOOR_NUM;
+    }
+    /* 队列拥塞代价：在途请求越多，排队增量越大（E3 qd>=4 拐点） */
+    cost += disks_[disk_id]->GetQueueLength() * (base / E_QUEUE_COST_DEN);
+    /* 成本比显著升高同样视作热/拥塞状态 */
+    if (p.cold_cost_x16 > 0 && p.cost_ewma_x16 * E_HOT_RATIO_DEN >= p.cold_cost_x16 * E_HOT_RATIO_NUM) {
+        if (cost < p.cost_ewma_x16) cost = p.cost_ewma_x16;
+    }
+    return cost;
+}
+
 int DiskManager::SelectSwapDisk(int swap_track, int now_tick) const {
     if (disks_.size() < 2) return 0;
     (void)swap_track;
     const int fast = 1;   /* 框架双盘契约：Disk0 HDD，Disk1 SSD */
     const int slow = 0;
-    const DiskPressure& pf = pressure_[fast];
-    bool hot = (now_tick < divert_until_tick_);
-    if (pf.sampled && pf.cold_cost_x16 > 0 && pf.cost_ewma_x16 > 0) {
-        if (pf.cost_ewma_x16 * E_HOT_RATIO_DEN >= pf.cold_cost_x16 * E_HOT_RATIO_NUM) hot = true;
-    }
-    if (disks_[fast]->GetQueueLength() >= E_SSD_QUEUE_KNEE) hot = true;
-    if (!hot) return fast;
-    /* 分流目标同样过载时保留原通道，避免把拥塞从一块盘转移到另一块盘 */
-    if (disks_[slow]->GetQueueLength() >= disks_[fast]->GetQueueLength() + 2) return fast;
-    return slow;
+    int fast_cost = EstimateSwapCostX16(fast, now_tick);
+    int slow_cost = EstimateSwapCostX16(slow, now_tick);
+    if (slow_cost + E_DIVERT_MARGIN_X16 < fast_cost) return slow;
+    return fast;
 }
 
-/* [成员E] APIC 自适应中断合并（突发触发 + 迟滞）：
- * 依据 E5/E6 实测：win=4 时突发中断节省约 65%，win>=6 反而劣化；
- * 每次窗口切换需 4~8 周期重配，故仅在短期内连续出现密集完成（gap<=4）
- * 累计突发分达到阈值后开启合并；长时间空闲后回落至 0。
- * 这样突发吞吐阶段获得合并收益，稀疏负载不付重配与唤醒延迟代价。 */
-void DiskManager::AdaptIrqCoalescing(int now_tick, int gap) {
-    const int burst_threshold = 3;   /* 两次以上密集完成间隔即认定进入突发阶段 */
-    const int idle_release = 60;     /* 空闲 60 tick 后退出合并，抑制频繁重配 */
+/* [成员E第4天] 异构双盘并发感知的 APIC 自适应中断合并（突发触发 + 长迟滞）：
+ * E5/E6 实测：win=4 时突发中断约省 65%，win>=6 劣化，窗口重配每次 4~8 周期；
+ * E2 实测：SSD 单次完成 2 周期、HDD 长寻道 12 周期，纯 HDD 顺序扫描无需合并，
+ * 过早合并只会增加唤醒等待。因此仅当密集完成来自 SSD，或 16 tick 内双盘均有完成
+ * （异构并发中断流）时才累计突发分；一次密集对（+2）即达阈值，但需驻留 20 tick，
+ * 空闲 90 tick（约 2 倍 E4 散热窗口）后才回落至 0，兼顾突发吞吐与稀疏唤醒延迟。 */
+void DiskManager::AdaptIrqCoalescing(int now_tick, int gap, int done_disk, bool cross_disk) {
+    const int burst_threshold = 2;   /* 一次密集完成对即认定进入突发阶段 */
+    const int idle_release = 90;     /* 空闲 90 tick 后退出合并，抑制频繁重配 */
     if (gap > 0) {
         irq_gap_ewma_ = (irq_gap_ewma_ > 0) ? (irq_gap_ewma_ * 3 + gap) / 4 : gap;
-        if (gap <= E_IRQ_MAX_WINDOW) {
+        if (gap <= E_IRQ_MAX_WINDOW && (done_disk == 1 || cross_disk)) {
             irq_burst_score_ += 2;
             irq_last_burst_tick_ = now_tick;
         }
@@ -339,9 +361,11 @@ void DiskManager::StepDisks() {
     int now_tick = callbacks_ ? callbacks_->GetCurrentTick() : 0;
     RefreshHardwarePressure(now_tick);
     int gap = -1;
+    int done_disk = -1;
     for (size_t i = 0; i < disks_.size(); ++i) {
         DiskRequest done;
         if (disks_[i]->StepTick(done)) {
+            done_disk = static_cast<int>(i);
             if (HwHal::IsReady()) {
                 int irq_c = HwHal::Get().irq_on_io_complete(now_tick);
                 if (irq_c > 0 && callbacks_) callbacks_->OnHardwareIrqCycles(irq_c);
@@ -355,7 +379,14 @@ void DiskManager::StepDisks() {
             }
         }
     }
-    AdaptIrqCoalescing(now_tick, gap);
+    bool cross_disk = false;
+    if (done_disk >= 0 && done_disk < 2) {
+        last_done_tick_[done_disk] = now_tick;
+        int other = 1 - done_disk;
+        /* 另一块盘在 16 tick 内也有完成 -> 异构双盘并发中断流 */
+        cross_disk = (last_done_tick_[other] >= 0 && now_tick - last_done_tick_[other] <= 16);
+    }
+    AdaptIrqCoalescing(now_tick, gap, done_disk, cross_disk);
 }
 
 bool DiskManager::RequestDiskIO(int pid, int disk_id, int track, bool is_write) {
